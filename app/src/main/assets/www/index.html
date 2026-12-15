@@ -589,12 +589,13 @@
             outVel = vec4(0.0); 
             // State is stored as (1 - A, B): keeps precision on 16-bit float GPUs where A sits near 1.0
             outColor = vec4(0.0, 0.0, 0.0, 1.0); 
-            outInk = vec4(0.0, 0.0, 0.0, 1.0); 
+            outInk = vec4(0.0);   // ink is premultiplied: rgb = colour * coverage, a = coverage
             
             if (u_useStartMap) {
-                float lum = texture(u_startMap, v_uv).a; 
-                if (lum > 0.5 && rand(v_uv * u_seed) > 0.95) { 
+                vec4 sm = texture(u_startMap, v_uv);
+                if (sm.a > 0.5 && rand(v_uv * u_seed) > 0.95) { 
                     outColor = vec4(0.0, 1.0, 0.0, 1.0); 
+                    outInk = vec4(sm.rgb, 1.0);   // seeds carry the start image's colour
                 } 
             } 
         }
@@ -925,6 +926,24 @@
             inkLaplace += getInk(vec2(0.0, texel.y), inkCenter);
             
             vec4 resultInk = clamp(inkCenter + (inkLaplace * u_colorDiffusion * 0.005) * u_dt * flowConstraint, 0.0, 1.0);
+
+            // ---- Colour inheritance: freshly grown matter takes the colour of the colony it grew from ----
+            // Diffusion alone is far slower than the growth front, so without this new growth would be unpainted.
+            {
+                float wL = smoothstep(0.05, 0.2, cL.g), wR = smoothstep(0.05, 0.2, cR.g);
+                float wD = smoothstep(0.05, 0.2, cD.g), wU = smoothstep(0.05, 0.2, cU.g);
+                vec4 acc = texture(u_inkState, v_uv + vec2(-texel.x, 0.0)) * wL
+                         + texture(u_inkState, v_uv + vec2( texel.x, 0.0)) * wR
+                         + texture(u_inkState, v_uv + vec2(0.0, -texel.y)) * wD
+                         + texture(u_inkState, v_uv + vec2(0.0,  texel.y)) * wU;
+                float wSum = wL + wR + wD + wU;
+                float here = smoothstep(0.05, 0.2, b);
+                if (acc.a > 0.001 && here > 0.0) {
+                    vec3 col = clamp(acc.rgb / acc.a, 0.0, 1.0);
+                    float rate = 0.35 * here * (1.0 - resultInk.a) * clamp(acc.a / max(wSum, 1e-4), 0.0, 1.0);
+                    resultInk = mix(resultInk, vec4(col, 1.0), clamp(rate * u_dt * 5.0, 0.0, 1.0));
+                }
+            }
             
             float cx = 0.5; float cy = 0.5;
             float maxDist = min(cx, cy) * 1.1;
@@ -1037,6 +1056,7 @@
         uniform sampler2D u_mask;
         uniform sampler2D u_topo;
         uniform sampler2D u_targetMap;
+        uniform sampler2D u_inkState;
         
         uniform vec2 u_res;
         uniform float u_contourMorph;
@@ -1111,8 +1131,11 @@
             float m_base = texture(u_mask, v_uv).r;
             blobIntensity *= smoothstep(0.0, 0.1, m_base); 
             
-            // IMPORTANT FIX: Guarantee vibrant color directly from the UI palette.
-            vec3 finalColor = u_brushColor;
+            // Each area shows the ink it was painted with (un-premultiplied so colours stay true).
+            // Matter that was never painted (e.g. before any ink reached it) shows as white.
+            vec4 ink = texture(u_inkState, v_uv);
+            vec3 inkColor = ink.a > 0.001 ? clamp(ink.rgb / ink.a, 0.0, 1.0) : vec3(1.0);
+            vec3 finalColor = mix(vec3(1.0), inkColor, smoothstep(0.0, 0.25, ink.a));
 
             if (u_useImageMaps && u_hasTargetMap && u_colorLevels >= 0.0 && u_maskBlendAmount > 0.0) {
                 float aspect = u_res.x / u_res.y;
@@ -1126,7 +1149,10 @@
                 
                 if (targetUV.x >= 0.0 && targetUV.x <= 1.0 && targetUV.y >= 0.0 && targetUV.y <= 1.0) {
                     vec3 targetColor = texture(u_targetMap, targetUV).rgb;
-                    if (u_colorLevels < 100.0) {
+                    if (u_colorLevels < 0.5) {
+                        // Monochrome: threshold luminance (avoids dividing by zero levels)
+                        targetColor = vec3(step(0.5, dot(targetColor, vec3(0.299, 0.587, 0.114))));
+                    } else if (u_colorLevels < 100.0) {
                         targetColor = floor(targetColor * u_colorLevels + 0.5) / u_colorLevels;
                     }
                     finalColor = mix(finalColor, targetColor, u_maskBlendAmount);
@@ -1449,9 +1475,13 @@
             const group = document.getElementById('imageMapsGroup');
             if (e.target.checked) {
                 group.classList.remove('opacity-50', 'pointer-events-none');
+                // Re-upload the image: the GPU copy is wiped whenever resolution/proportions change,
+                // and an empty target map would act as a wall everywhere and stop all growth.
+                if (targetMaskImg) updateTargetMask();
             } else {
                 group.classList.add('opacity-50', 'pointer-events-none');
             }
+            if (isPaused) renderToScreen();
         });
 
         document.getElementById('targetMaskInvert').addEventListener('change', () => { 
@@ -2545,7 +2575,7 @@
 
         window.exportSVG = function() {
             let layer = getCPULayer(); 
-            let colorLayer = getColorCPULayer(); 
+            let colorLayer = getColorCPULayer();   // premultiplied ink: rgb = colour*coverage, a = coverage
             let rings = extractPerimeter(layer); 
             
             let svgStr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" shape-rendering="geometricPrecision"><rect width="${width}" height="${height}" fill="#000000" />\n`;
@@ -2554,89 +2584,89 @@
             
             let useImg = document.getElementById('useImageMaps').checked;
             let targetColorLimitEl = document.getElementById('targetColorLimit'); 
-            let cLimit = targetColorLimitEl ? parseFloat(targetColorLimitEl.value) : 999.0; 
-            let useOverlay = useImg && targetMaskImg && cLimit >= 0.0;
-            let maskInvert = document.getElementById('targetMaskInvert').checked; 
+            let cLimit = targetColorLimitEl ? parseFloat(targetColorLimitEl.value) : -1.0; 
+            let useOverlay = useImg && targetMaskImg && targetMaskRgbaCache && cLimit >= 0.0;
             let maskScale = parseFloat(document.getElementById('targetMaskScaleVal').value) || 1.0; 
             let maskRot = (parseFloat(document.getElementById('targetMaskRotVal').value) || 0.0) * (Math.PI / 180.0);
-            
-            for (let rIndex = 0; rIndex < rings.length; rIndex++) { 
-                let rn = rings[rIndex];
-                let pData = "";
-                let cx = 0;
-                let cy = 0;
-                
+            let aspect = width / height;
+
+            // --- Group rings into shapes: each outer boundary + the holes inside it ---
+            let area = (r) => { let a = 0; for (let i = 0; i < r.length; i++) { let p = r[i], q = r[(i + 1) % r.length]; a += p.x * q.y - q.x * p.y; } return a / 2; };
+            let bbox = (r) => { let b = [Infinity, Infinity, -Infinity, -Infinity]; for (const p of r) { b[0] = Math.min(b[0], p.x); b[1] = Math.min(b[1], p.y); b[2] = Math.max(b[2], p.x); b[3] = Math.max(b[3], p.y); } return b; };
+            let inside = (pt, r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { let a = r[i], b = r[j]; if (((a.y > pt.y) !== (b.y > pt.y)) && (pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x)) c = !c; } return c; };
+
+            let info = rings.filter(r => r.length >= 3).map(r => ({ r, a: area(r), bb: bbox(r), holes: [] }));
+            if (!info.length) { saveTextParts("color.svg", "image/svg+xml", [svgStr + `</svg>`], ''); return; }
+            let biggest = info.reduce((m, o) => Math.abs(o.a) > Math.abs(m.a) ? o : m, info[0]);
+            let outerSign = Math.sign(biggest.a) || 1;
+            let outers = info.filter(o => Math.sign(o.a) === outerSign);
+            for (const h of info.filter(o => Math.sign(o.a) !== outerSign)) {
+                let pt = h.r[0], best = null;
+                for (const o of outers) {
+                    if (pt.x < o.bb[0] || pt.x > o.bb[2] || pt.y < o.bb[1] || pt.y > o.bb[3]) continue;
+                    if (Math.abs(o.a) <= Math.abs(h.a)) continue;
+                    if (inside(pt, o.r) && (!best || Math.abs(o.a) < Math.abs(best.a))) best = o;
+                }
+                if (best) best.holes.push(h.r); else outers.push(h);   // orphan: draw it on its own
+            }
+
+            // --- Colour sampling (same maths as the on-screen shader) ---
+            let overlayAt = (px, py) => {
+                let x = ((px + 0.5) / width - 0.5) * aspect, y = (py + 0.5) / height - 0.5;
+                let c = Math.cos(maskRot), s = Math.sin(maskRot);
+                let rx = (x * c - y * s) / aspect, ry = x * s + y * c;
+                let fx = rx / maskScale + 0.5, fy = ry / maskScale + 0.5;
+                if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return null;
+                let tx = Math.min(width - 1, Math.floor(fx * width)), ty = Math.min(height - 1, Math.floor(fy * height));
+                let ti = ((height - 1 - ty) * width + tx) * 4;
+                let col = [targetMaskRgbaCache[ti] / 255, targetMaskRgbaCache[ti + 1] / 255, targetMaskRgbaCache[ti + 2] / 255];
+                if (cLimit < 0.5) { let l = col[0] * 0.299 + col[1] * 0.587 + col[2] * 0.114; col = l >= 0.5 ? [1, 1, 1] : [0, 0, 0]; }
+                else if (cLimit < 100.0) col = col.map(v => Math.floor(v * cLimit + 0.5) / cLimit);
+                return col;
+            };
+            let shapeColor = (ringList) => {
+                let sr = 0, sg = 0, sb = 0, sa = 0, or = 0, og = 0, ob = 0, on = 0;
+                for (const r of ringList) for (const p of r) {
+                    let bx = Math.floor(p.x), by = Math.floor(p.y);
+                    for (let dy = -1; dy <= 0; dy++) for (let dx = -1; dx <= 0; dx++) {   // the 4 pixels touching this vertex
+                        let x = bx + dx, y = by + dy;
+                        if (x < 0 || y < 0 || x >= width || y >= height) continue;
+                        let i = y * width + x;
+                        if (layer[i] !== 1) continue;   // only pixels that belong to the shape
+                        sr += colorLayer[i * 4]; sg += colorLayer[i * 4 + 1]; sb += colorLayer[i * 4 + 2]; sa += colorLayer[i * 4 + 3];
+                        if (useOverlay) { let o = overlayAt(x, y); if (o) { or += o[0]; og += o[1]; ob += o[2]; } on++; }
+                    }
+                }
+                let col = sa > 0.5 ? [sr / sa, sg / sa, sb / sa] : [1, 1, 1];   // unpainted matter = white (as on screen)
+                if (useOverlay && on > 0) col = [or / on, og / on, ob / on];
+                return `rgb(${col.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255)).join(',')})`;
+            };
+
+            let ringPath = (rn) => {
+                let d = "";
                 if (rn.length > 4) { 
                     let lx = (rn[rn.length - 1].x + rn[0].x) / 2.0;
                     let ly = height - 1 - (rn[rn.length - 1].y + rn[0].y) / 2.0; 
-                    pData += `M ${lx.toFixed(1)} ${ly.toFixed(1)} `; 
-                    
-                    for(let i = 0; i < rn.length; i++) { 
-                        let p1 = rn[i];
-                        let p2 = rn[(i + 1) % rn.length]; 
-                        cx += p1.x; 
-                        cy += p1.y; 
-                        pData += `Q ${p1.x.toFixed(1)} ${(height - 1 - p1.y).toFixed(1)} ${((p1.x + p2.x) / 2.0).toFixed(1)} ${(height - 1 - (p1.y + p2.y) / 2.0).toFixed(1)} `; 
+                    d += `M ${lx.toFixed(1)} ${ly.toFixed(1)} `; 
+                    for (let i = 0; i < rn.length; i++) { 
+                        let p1 = rn[i], p2 = rn[(i + 1) % rn.length]; 
+                        d += `Q ${p1.x.toFixed(1)} ${(height - 1 - p1.y).toFixed(1)} ${((p1.x + p2.x) / 2.0).toFixed(1)} ${(height - 1 - (p1.y + p2.y) / 2.0).toFixed(1)} `; 
                     } 
                 } else { 
-                    pData += `M ${rn[0].x.toFixed(1)} ${(height - 1 - rn[0].y).toFixed(1)} `; 
-                    for(let i = 1; i < rn.length; i++) { 
-                        cx += rn[i].x; 
-                        cy += rn[i].y; 
-                        pData += `L ${rn[i].x.toFixed(1)} ${(height - 1 - rn[i].y).toFixed(1)} `; 
-                    } 
+                    d += `M ${rn[0].x.toFixed(1)} ${(height - 1 - rn[0].y).toFixed(1)} `; 
+                    for (let i = 1; i < rn.length; i++) d += `L ${rn[i].x.toFixed(1)} ${(height - 1 - rn[i].y).toFixed(1)} `; 
                 }
-                
-                cx /= rn.length; 
-                cy /= rn.length; 
-                
-                let px = Math.floor(Math.max(0, Math.min(width - 1, cx)));
-                let py = Math.floor(Math.max(0, Math.min(height - 1, cy)));
-                let pixIdx = (py * width + px) * 4;
-                
-                let cr = colorLayer[pixIdx];
-                let cg = colorLayer[pixIdx + 1];
-                let cb = colorLayer[pixIdx + 2];
-                
-                if (useOverlay && targetMaskRgbaCache) { 
-                    let nX = px / width - 0.5;
-                    let nY = py / height - 0.5; 
-                    
-                    let cRot = Math.cos(-maskRot);
-                    let sRot = Math.sin(-maskRot); 
-                    
-                    let rX = nX * cRot - nY * sRot;
-                    let rY = nX * sRot + nY * cRot; 
-                    let fX = rX / maskScale + 0.5;
-                    let fY = rY / maskScale + 0.5;
-                    
-                    if (fX >= 0 && fX <= 1 && fY >= 0 && fY <= 1) { 
-                        let tx = Math.floor(fX * width);
-                        let ty = Math.floor(fY * height);
-                        let ti = ((height - 1 - ty) * width + tx) * 4; 
-                        cr = targetMaskRgbaCache[ti]; 
-                        cg = targetMaskRgbaCache[ti + 1]; 
-                        cb = targetMaskRgbaCache[ti + 2]; 
-                    } else { 
-                        cr = 0; cg = 0; cb = 0; 
-                    }
-                    if(maskInvert) { 
-                        cr = 255 - cr; cg = 255 - cg; cb = 255 - cb; 
-                    }
-                }
-                if (cLimit < 100.0 && useOverlay) { 
-                    cr = Math.floor((cr / 255.0) * cLimit + 0.5) / cLimit * 255.0; 
-                    cg = Math.floor((cg / 255.0) * cLimit + 0.5) / cLimit * 255.0; 
-                    cb = Math.floor((cb / 255.0) * cLimit + 0.5) / cLimit * 255.0; 
-                }
-                
-                let hexColor = `rgb(${Math.round(cr)},${Math.round(cg)},${Math.round(cb)})`; 
-                pData += "Z "; 
-                
+                return d + "Z ";
+            };
+
+            for (const o of outers) {
+                let all = [o.r, ...o.holes];
+                let color = shapeColor(all);
+                let d = all.map(ringPath).join('');   // outer + holes in one path, so holes stay empty
                 if (isStroke) {
-                    svgStr += `<path d="${pData}" fill="none" stroke="${hexColor}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />\n`;
+                    svgStr += `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />\n`;
                 } else {
-                    svgStr += `<path d="${pData}" fill="${hexColor}" fill-rule="evenodd" />\n`;
+                    svgStr += `<path d="${d}" fill="${color}" fill-rule="evenodd" />\n`;
                 }
             }
             
@@ -2694,15 +2724,24 @@
             gl.useProgram(simProgram); 
             gl.viewport(0, 0, width, height);
 
+            // Sampler units are fixed; set them once and bind the textures that don't ping-pong once.
+            // (Looking up uniform locations every pass was costly on mobile at hundreds of passes/frame.)
+            if (!simulateGPU.unitsSet) {
+                ["u_state","u_variance","u_mask","u_topo","u_targetMap","u_inkState","u_velState","u_mathMap"].forEach((n, i) => {
+                    gl.uniform1i(gl.getUniformLocation(simProgram, n), i);
+                });
+                simulateGPU.unitsSet = true;
+            }
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texVarPing);
+            gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texMask);
+            gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, texTopo);
+            gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, texTargetMap);
+            gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, texMathMap);
+
             for (let i = 0; i < sIterations; i++) {
-                gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texPing); gl.uniform1i(gl.getUniformLocation(simProgram, "u_state"), 0);
-                gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texVarPing); gl.uniform1i(gl.getUniformLocation(simProgram, "u_variance"), 1);
-                gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texMask); gl.uniform1i(gl.getUniformLocation(simProgram, "u_mask"), 2);
-                gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, texTopo); gl.uniform1i(gl.getUniformLocation(simProgram, "u_topo"), 3);
-                gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, texTargetMap); gl.uniform1i(gl.getUniformLocation(simProgram, "u_targetMap"), 4);
-                gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, texColorPing); gl.uniform1i(gl.getUniformLocation(simProgram, "u_inkState"), 5);
-                gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, texVelPing); gl.uniform1i(gl.getUniformLocation(simProgram, "u_velState"), 6);
-                gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, texMathMap); gl.uniform1i(gl.getUniformLocation(simProgram, "u_mathMap"), 7);
+                gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texPing);
+                gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, texColorPing);
+                gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, texVelPing);
 
                 gl.bindFramebuffer(gl.FRAMEBUFFER, fboPong); 
                 gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2735,7 +2774,10 @@
                 u_targetRot: ["1f", currentMaskRot], 
                 u_maskInvertAmount: ["1f", currentMaskInvert], 
                 u_maskBlendAmount: ["1f", currentMaskBlend],
-                u_brushColor: ["3fv", hexToRgb(currentBrushColor)] 
+                u_colorLevels: ["1f", parseFloat(document.getElementById('targetColorLimit').value)],
+                // sampler units must match the texture list below (previously all defaulted to unit 0)
+                u_state: ["1i", 0], u_variance: ["1i", 1], u_mask: ["1i", 2], u_topo: ["1i", 3],
+                u_targetMap: ["1i", 4], u_inkState: ["1i", 5]
             }, [texPing, texVarPing, texMask, texTopo, texTargetMap, texColorPing], null);
         }
 
