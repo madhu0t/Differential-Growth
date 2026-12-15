@@ -1,0 +1,40 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Rebuild the offline Tailwind stylesheet from index.html, so any UI edits keep their styling
+      - name: Build Tailwind CSS
+        run: npx --yes tailwindcss@3.4.17 -c tailwind.config.js -i tailwind.input.css -o app/src/main/assets/www/tw.css --minify
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk DifferentialGrowth.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DifferentialGrowth-apk
+          path: DifferentialGrowth.apk

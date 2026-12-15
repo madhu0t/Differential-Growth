@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.math.differentialgrowth'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.math.differentialgrowth'
+        minSdk 24          // Android 7.0+ (WebGL2 needs an up-to-date Android System WebView)
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // Keep the bundled web assets uncompressed-friendly and never strip them
+    androidResources {
+        noCompress 'html', 'js', 'css'
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+}
